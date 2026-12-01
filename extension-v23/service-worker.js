@@ -516,8 +516,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     else if (message.type === 'CONFIRM_DELETE_RULE') {
       const rule = await getDeleteRule(message.id);
       if (!rule || rule.status !== 'awaiting_confirmation') throw new Error('這筆刪除排程目前沒有等待確認的商品。');
-      const ids = (rule.candidates || []).map(item => item.itemId).filter(Boolean);
-      if (!ids.length) throw new Error('沒有可刪除的 Marketplace 商品 ID。');
+      const ids = (rule.candidates || []).map(item => item.itemId || item.candidateId).filter(Boolean);
+      if (!ids.length) throw new Error('沒有可刪除的 Marketplace 商品識別資料。');
       await launchDeleteRule(rule.id, true, ids);
       sendResponse({ok: true});
     }
@@ -665,3 +665,4 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   })().catch(error => sendResponse({ok: false, error: error.message}));
   return true;
 });
+
