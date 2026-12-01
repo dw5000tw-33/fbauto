@@ -98,7 +98,7 @@ function buildPanel() {
   const panel = document.createElement('aside');
   panel.id = PANEL_ID;
   panel.innerHTML = `
-    <header><b>33 Marketplace 自動上架助手</b><span>v2.6.3</span><button data-close aria-label="關閉">×</button></header>
+    <header><b>33 Marketplace 自動上架助手</b><span>v2.6.4</span><button data-close aria-label="關閉">×</button></header>
     <div class="works-body">
       <div class="works-status" data-status>建立案件後設定時間；到點由擴充功能自動上架。</div>
       <label>選擇案件資料夾<input data-folder type="file" webkitdirectory multiple></label>
@@ -1130,6 +1130,31 @@ function clickExactText(scope, role, names) {
   return target;
 }
 
+function controlText(element) {
+  return clean(element?.innerText || element?.textContent || element?.getAttribute?.('aria-label') || element?.getAttribute?.('title'));
+}
+
+function visibleFacebookDialogs() {
+  return [...document.querySelectorAll('[role="dialog"]')]
+    .filter(dialog => visible(dialog) && !dialog.closest(`#${PANEL_ID}`));
+}
+
+function topFacebookDialog(pattern = null) {
+  const dialogs = visibleFacebookDialogs();
+  if (!dialogs.length) return null;
+  if (!pattern) return dialogs.at(-1);
+  return [...dialogs].reverse().find(dialog => pattern.test(clean(dialog.innerText || dialog.textContent))) || null;
+}
+
+function visibleFacebookAction(dialog, names) {
+  const exact = element => names.includes(controlText(element)) && visible(element) && elementEnabled(element);
+  const scoped = [...(dialog?.querySelectorAll?.('button,[role="button"]') || [])].filter(exact);
+  if (scoped.length) return scoped.at(-1);
+  const global = [...document.querySelectorAll('button,[role="button"]')]
+    .filter(element => !element.closest(`#${PANEL_ID}`) && exact(element));
+  return global.at(-1) || null;
+}
+
 function deleteRuleMatches(rule, text) {
   const haystack = clean(text).toLocaleLowerCase('zh-Hant');
   const keys = (rule.keywords || []).map(value => clean(value).toLocaleLowerCase('zh-Hant')).filter(Boolean);
@@ -1353,7 +1378,7 @@ async function deleteMarketplaceCandidate(candidate, slow = false) {
   clickExactText(menu, 'menuitem', ['刪除商品', 'Delete listing']);
   let handledUnsold = false;
   for (let step = 0; step < 5; step++) {
-    const dialog = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].find(visible), 20000);
+    const dialog = await waitFor(() => topFacebookDialog(/刪除商品|確定要刪除|是否已售出|未售出|Delete listing|Are you sure|sold/i) || topFacebookDialog(), 20000);
     const dialogText = clean(dialog.innerText);
     const unsold = [...dialog.querySelectorAll('[role="radio"]')].find(element => {
       let node = element;
@@ -1370,8 +1395,7 @@ async function deleteMarketplaceCandidate(candidate, slow = false) {
     const actionNames = unsold
       ? ['繼續', 'Continue', '下一步', 'Next']
       : ['刪除', 'Delete', '確認', 'Confirm', '繼續', 'Continue'];
-    const action = [...dialog.querySelectorAll('button,[role="button"]')]
-      .find(element => actionNames.includes(clean(element.innerText)) && elementEnabled(element));
+    const action = await waitFor(() => visibleFacebookAction(dialog, actionNames), 10000, 250).catch(() => null);
     if (!action) throw new Error(`無法辨識 Facebook 刪除確認按鈕：${dialogText.slice(0, 80)}`);
     action.click();
     await sleep(pause * 2);
