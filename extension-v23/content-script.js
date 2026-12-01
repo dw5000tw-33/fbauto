@@ -11,8 +11,18 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
 const visible = element => Boolean(element && element.getClientRects().length);
 
-function send(message) {
-  return chrome.runtime.sendMessage(message);
+async function send(message) {
+  try {
+    return await chrome.runtime.sendMessage(message);
+  } catch (error) {
+    if (/Extension context invalidated/i.test(error?.message || '')) {
+      const panel = document.getElementById(PANEL_ID);
+      const status = panel?.querySelector('[data-status]');
+      if (status) status.textContent = '擴充功能剛重新載入；請先重新整理 Facebook，再重新打開助手面板。';
+      throw new Error('擴充功能已重新載入，請重新整理 Facebook 頁面。');
+    }
+    throw error;
+  }
 }
 
 function statusText(status) {
@@ -88,7 +98,7 @@ function buildPanel() {
   const panel = document.createElement('aside');
   panel.id = PANEL_ID;
   panel.innerHTML = `
-    <header><b>33 Marketplace 自動上架助手</b><span>v2.6.2</span><button data-close aria-label="關閉">×</button></header>
+    <header><b>33 Marketplace 自動上架助手</b><span>v2.6.3</span><button data-close aria-label="關閉">×</button></header>
     <div class="works-body">
       <div class="works-status" data-status>建立案件後設定時間；到點由擴充功能自動上架。</div>
       <label>選擇案件資料夾<input data-folder type="file" webkitdirectory multiple></label>
@@ -1167,27 +1177,100 @@ function moreOptionsButton(card) {
     !/分享|Share|推廣|Boost/i.test(clean(button.innerText || button.getAttribute('aria-label'))));
 }
 
-function visibleListingCandidates(rule) {
-  const found = new Map();
-  let detectedCount = 0;
+function titleFromMoreButton(button) {
+  const label = clean(button?.getAttribute('aria-label') || button?.innerText || button?.getAttribute('title'));
+  return clean(label
+    .replace(/適用的更多(?:選項|動作).*$/i, '')
+    .replace(/(?:的)?更多(?:選項|動作).*$/i, '')
+    .replace(/(?:More options|More actions)(?: for)?\s*/i, ''));
+}
+
+function listingCardForMoreButton(more) {
+  const title = titleFromMoreButton(more);
+  let node = more;
+  for (let depth = 0; node && depth < 12; depth++, node = node.parentElement) {
+    const text = clean(node.innerText);
+    if (!/(?:NT\$|\$)\s*[\d,]+/i.test(text)) continue;
+    if (title && !text.includes(title)) continue;
+    return node;
+  }
+  return null;
+}
+
+function textHash(value) {
+  let hash = 2166136261;
+  for (const character of String(value || '')) {
+    hash ^= character.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function candidateIdentity(candidate) {
+  return candidate?.itemId || candidate?.candidateId || '';
+}
+
+function listingCardDescriptors() {
+  const descriptors = [];
+  const occurrence = new Map();
+  const moreButtons = [...document.querySelectorAll('button,[role="button"]')].filter(button => {
+    if (!visible(button)) return false;
+    const label = clean(button.getAttribute('aria-label') || button.innerText || button.getAttribute('title'));
+    return /適用的更多(?:選項|動作)|More (?:options|actions)/i.test(label);
+  });
+  for (const more of moreButtons) {
+    const card = listingCardForMoreButton(more);
+    if (!card) continue;
+    const links = [...card.querySelectorAll('a[href]')];
+    const itemLink = links.find(link => marketplaceItemId(link.href));
+    const itemId = marketplaceItemId(itemLink?.href);
+    const title = titleFromMoreButton(more) || listingCandidateTitle(card, itemLink, itemId);
+    if (!title) continue;
+    const text = clean(card.innerText);
+    const price = text.match(/(?:NT\$|\$)\s*[\d,]+/i)?.[0] || '';
+    const listed = text.match(/\d{1,2}\/\d{1,2}\s*上架/i)?.[0] || '';
+    const base = `${title}|${price}|${listed}`;
+    const ordinal = (occurrence.get(base) || 0) + 1;
+    occurrence.set(base, ordinal);
+    descriptors.push({
+      itemId,
+      candidateId: itemId || `card-${textHash(base)}-${ordinal}`,
+      ordinal,
+      title,
+      url: itemLink?.href || '',
+      card,
+      more
+    });
+  }
+  if (descriptors.length) return descriptors;
   for (const link of listingLinks()) {
     const itemId = marketplaceItemId(link.href);
-    if (!itemId || found.has(itemId)) continue;
     const card = listingCardForLink(link);
-    if (!card) continue;
-    detectedCount++;
+    const more = moreOptionsButton(card);
+    if (!itemId || !card || !more || descriptors.some(item => item.itemId === itemId)) continue;
     const title = listingCandidateTitle(card, link, itemId);
-    if (!title || !deleteRuleMatches(rule, title)) continue;
-    found.set(itemId, {itemId, title, url: link.href});
+    if (title) descriptors.push({itemId, candidateId: itemId, ordinal: 1, title, url: link.href, card, more});
   }
-  return {candidates: [...found.values()], detectedCount};
+  return descriptors;
+}
+
+function visibleListingCandidates(rule) {
+  const found = new Map();
+  const descriptors = listingCardDescriptors();
+  for (const item of descriptors) {
+    const identity = candidateIdentity(item);
+    if (!identity || found.has(identity) || !deleteRuleMatches(rule, item.title)) continue;
+    const {card, more, ...candidate} = item;
+    found.set(identity, candidate);
+  }
+  return {candidates: [...found.values()], detectedCount: descriptors.length};
 }
 
 async function scanKeywordDeleteCandidates(rule) {
   if (!location.pathname.startsWith('/marketplace/you/selling')) throw new Error('目前不是 Facebook「你的商品」頁面。');
   const loadTimeout = rule.speedMode === 'slow' ? 90000 : 45000;
-  await waitFor(() => listingLinks().length > 0, loadTimeout, 500).catch(() => {
-    throw new Error('Facebook 商品清單尚未載入，沒有讀取到任何商品連結。');
+  await waitFor(() => listingCardDescriptors().length > 0, loadTimeout, 500).catch(() => {
+    throw new Error('Facebook 商品清單尚未載入，沒有讀取到任何商品卡片。');
   });
   const scroller = document.scrollingElement || document.documentElement;
   const original = scroller.scrollTop;
@@ -1204,7 +1287,7 @@ async function scanKeywordDeleteCandidates(rule) {
     while (Date.now() < end) {
       const current = visibleListingCandidates(rule);
       detectedCount = Math.max(detectedCount, current.detectedCount);
-      current.candidates.forEach(item => found.set(item.itemId, item));
+      current.candidates.forEach(item => found.set(candidateIdentity(item), item));
       const atEnd = scroller.scrollTop + window.innerHeight >= scroller.scrollHeight - 8;
       if (atEnd) {
         unchanged++;
@@ -1241,18 +1324,18 @@ async function scanKeywordDeleteCandidates(rule) {
   return result.candidates;
 }
 
-async function findListingByItemId(itemId, timeout = 60000) {
+async function findListingCandidate(candidate, timeout = 60000) {
   const scroller = document.scrollingElement || document.documentElement;
   scroller.scrollTop = 0;
   const end = Date.now() + timeout;
   let previous = -1;
   while (Date.now() < end) {
-    for (const link of listingLinks()) {
-      if (marketplaceItemId(link.href) !== itemId) continue;
-      const card = listingCardForLink(link);
-      const more = moreOptionsButton(card);
-      if (card && more) return {card, more};
-    }
+    const identity = candidateIdentity(candidate);
+    const current = listingCardDescriptors().find(item =>
+      candidateIdentity(item) === identity ||
+      (!candidate.itemId && item.title === candidate.title && (item.ordinal || 1) === (candidate.ordinal || 1))
+    );
+    if (current?.card && current?.more) return {card: current.card, more: current.more};
     if (scroller.scrollTop === previous || scroller.scrollTop + window.innerHeight >= scroller.scrollHeight - 8) break;
     previous = scroller.scrollTop;
     scroller.scrollTop = Math.min(scroller.scrollTop + Math.max(500, window.innerHeight * .75), scroller.scrollHeight);
@@ -1263,7 +1346,7 @@ async function findListingByItemId(itemId, timeout = 60000) {
 
 async function deleteMarketplaceCandidate(candidate, slow = false) {
   const pause = slow ? 1800 : 900;
-  const target = await findListingByItemId(candidate.itemId, slow ? 120000 : 60000);
+  const target = await findListingCandidate(candidate, slow ? 120000 : 60000);
   if (!target) throw new Error('找不到商品卡片，可能已被刪除或清單尚未載入。');
   target.more.click();
   const menu = await waitFor(() => [...document.querySelectorAll('[role="menu"]')].find(visible), 20000);
@@ -1296,8 +1379,10 @@ async function deleteMarketplaceCandidate(candidate, slow = false) {
     if (!stillVisible) break;
   }
   if (!handledUnsold) throw new Error('刪除流程中沒有出現「否，未售出」，已停止以避免選錯原因。');
-  await waitFor(() => ![...document.querySelectorAll('a[href]')]
-    .some(link => marketplaceItemId(link.href) === candidate.itemId), slow ? 45000 : 25000, 500);
+  await waitFor(() => !listingCardDescriptors().some(item =>
+    candidateIdentity(item) === candidateIdentity(candidate) ||
+    (!candidate.itemId && item.title === candidate.title && (item.ordinal || 1) === (candidate.ordinal || 1))
+  ), slow ? 45000 : 25000, 500);
 }
 
 async function runKeywordDeleteRule(rule, approvedItemIds = null) {
@@ -1319,7 +1404,8 @@ async function runKeywordDeleteRule(rule, approvedItemIds = null) {
       return;
     }
     const approved = approvedItemIds ? new Set(approvedItemIds) : null;
-    const targets = approved ? candidates.filter(item => approved.has(item.itemId)) : candidates;
+    const targets = approved ? candidates.filter(item => approved.has(candidateIdentity(item))) : candidates;
+    targets.sort((a, b) => (b.ordinal || 0) - (a.ordinal || 0));
     const deleted = [];
     const failed = [];
     for (let index = 0; index < targets.length; index++) {
@@ -1334,7 +1420,7 @@ async function runKeywordDeleteRule(rule, approvedItemIds = null) {
     }
     if (approved) {
       for (const itemId of approved) {
-        if (!targets.some(item => item.itemId === itemId)) failed.push({itemId, title: itemId, error: '已確認的商品目前未在清單中找到。'});
+        if (!targets.some(item => candidateIdentity(item) === itemId)) failed.push({itemId, title: itemId, error: '已確認的商品目前未在清單中找到。'});
       }
     }
     await send({type: 'KEYWORD_DELETE_RESULT', id: rule.id, deleted, failed});
@@ -1408,3 +1494,4 @@ send({type: 'GET_CURRENT_TAB_MARKETPLACE_JOB'}).then(response => {
     watchPublishOutcome(response.job).catch(() => {});
   }
 }).catch(() => {});
+
